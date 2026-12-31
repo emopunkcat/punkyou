@@ -1,0 +1,11 @@
+{
+  "name": "punkyou",
+  "version": "0.2.0",
+  "description": "Constant user learning for pi: opt-in capture, transactional SQLite profile store, Hindsight outbox projection, scoped injection.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/"
+  }
+}

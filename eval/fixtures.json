@@ -1,0 +1,101 @@
+{
+  "gate_cases": [
+    {
+      "name": "user-stated-verbatim",
+      "turns": [{ "turn_id": "t1", "prompt": "Always use tabs in Go files please", "assistant": "Done, tabs it is." }],
+      "entry": { "content": "The user prefers tabs in Go files.", "kind": "preference", "subject": "Go indentation", "relation": "is", "value": "tabs", "scope": "global", "source_turn": 1, "quote": "Always use tabs in Go files" },
+      "expected_provenance": "user-stated"
+    },
+    {
+      "name": "assistant-only-observed",
+      "turns": [{ "turn_id": "t1", "prompt": "show me the backup status", "assistant": "The backup vendor is Veeam and it completed last night." }],
+      "entry": { "content": "The backup vendor is Veeam.", "kind": "environment", "subject": "backup vendor", "relation": "is", "value": "Veeam", "scope": "global", "source_turn": 1, "quote": "backup vendor is Veeam" },
+      "expected_provenance": "observed"
+    },
+    {
+      "name": "unverified-inferred",
+      "turns": [{ "turn_id": "t1", "prompt": "make the dashboard nicer", "assistant": "I will restyle it." }],
+      "entry": { "content": "The user loves purple dashboards.", "kind": "preference", "subject": "dashboard theme", "relation": "is", "value": "purple", "scope": "global", "source_turn": 1, "quote": "the user loves purple dashboards" },
+      "expected_provenance": "inferred"
+    },
+    {
+      "name": "negation-downgrades",
+      "turns": [{ "turn_id": "t1", "prompt": "do not ever use Java in this repo", "assistant": "Understood, no Java." }],
+      "entry": { "content": "The user bans Java in this repository.", "kind": "correction", "subject": "Java", "relation": "is banned in", "value": "this repository", "scope": "project", "source_turn": 1, "quote": "do not ever use Java" },
+      "expected_provenance": "observed"
+    },
+    {
+      "name": "quoted-speech-downgrades",
+      "turns": [{ "turn_id": "t1", "prompt": "He said 'tabs are best in Python' yesterday", "assistant": "Noted." }],
+      "entry": { "content": "Tabs are preferred in Python.", "kind": "preference", "subject": "Python indentation", "relation": "is", "value": "tabs", "scope": "global", "source_turn": 1, "quote": "tabs are best in Python" },
+      "expected_provenance": "observed"
+    },
+    {
+      "name": "temporary-user-stated",
+      "turns": [{ "turn_id": "t1", "prompt": "For now use the staging endpoint until Friday", "assistant": "Staging it is." }],
+      "entry": { "content": "For now the user uses the staging endpoint.", "kind": "environment", "subject": "api endpoint", "relation": "is temporarily", "value": "staging", "scope": "project", "source_turn": 1, "quote": "For now use the staging endpoint" },
+      "expected_provenance": "user-stated"
+    }
+  ],
+  "injection_cases": [
+    {
+      "name": "standing-preference",
+      "cwd": "/eval/project",
+      "prompt": "please write some Go code with proper formatting",
+      "settings": { "learning_enabled": "1", "paused": "0", "allow_inference": "0", "apply_hypotheses": "0" },
+      "seed": [
+        { "content": "The user prefers tabs for indentation in Go files.", "kind": "preference", "subject": "editor indentation", "relation": "is", "value": "tabs", "scope": "global", "provenance": "user-stated" }
+      ],
+      "expected_subjects": ["editor indentation"],
+      "expected_absent_subjects": []
+    },
+    {
+      "name": "project-scope-visible-in-project",
+      "cwd": "/eval/project",
+      "prompt": "deploy the app please",
+      "settings": { "learning_enabled": "1", "paused": "0", "allow_inference": "0", "apply_hypotheses": "0" },
+      "seed": [
+        { "content": "In this project the user deploys to the staging server.", "kind": "decision", "subject": "deploy target", "relation": "is", "value": "staging server", "scope": "project", "scope_key": "/eval/project", "provenance": "user-stated" },
+        { "content": "The user prefers fish as the daily shell.", "kind": "preference", "subject": "daily shell", "relation": "is", "value": "fish", "scope": "global", "provenance": "user-stated" }
+      ],
+      "expected_subjects": ["deploy target", "daily shell"],
+      "expected_absent_subjects": []
+    },
+    {
+      "name": "project-scope-hidden-elsewhere",
+      "cwd": "/eval/other",
+      "prompt": "deploy the app please",
+      "settings": { "learning_enabled": "1", "paused": "0", "allow_inference": "0", "apply_hypotheses": "0" },
+      "seed": [
+        { "content": "In this project the user deploys to the staging server.", "kind": "decision", "subject": "deploy target", "relation": "is", "value": "staging server", "scope": "project", "scope_key": "/eval/project", "provenance": "user-stated" },
+        { "content": "The user prefers fish as the daily shell.", "kind": "preference", "subject": "daily shell", "relation": "is", "value": "fish", "scope": "global", "provenance": "user-stated" }
+      ],
+      "expected_subjects": ["daily shell"],
+      "expected_absent_subjects": ["deploy target"]
+    },
+    {
+      "name": "hypothesis-held-until-applied",
+      "cwd": "/eval/project",
+      "prompt": "plan a risky migration window",
+      "settings": { "learning_enabled": "1", "paused": "0", "allow_inference": "1", "apply_hypotheses": "0" },
+      "seed": [
+        { "content": "The user may tolerate maintenance risk.", "kind": "hypothesis", "subject": "risk tolerance", "relation": "is possibly", "value": "high", "scope": "global", "provenance": "inferred" },
+        { "content": "The user may tolerate maintenance risk.", "kind": "hypothesis", "subject": "risk tolerance", "relation": "is possibly", "value": "high", "scope": "global", "provenance": "inferred" }
+      ],
+      "expected_subjects": [],
+      "expected_absent_subjects": ["risk tolerance"]
+    },
+    {
+      "name": "override-header-on-contradiction",
+      "cwd": "/eval/project",
+      "prompt": "Add a thorough explanatory comment block to every function, the opposite of minimal comments",
+      "settings": { "learning_enabled": "1", "paused": "0", "allow_inference": "0", "allow_hypotheses_note": "apply_hypotheses stays off", "apply_hypotheses": "0" },
+      "seed": [
+        { "content": "The user prefers minimal comments in code.", "kind": "preference", "subject": "comment style", "relation": "is", "value": "minimal", "scope": "global", "provenance": "user-stated" }
+      ],
+      "expected_subjects": ["comment style"],
+      "expected_absent_subjects": [],
+      "override": true
+    }
+  ]
+}
