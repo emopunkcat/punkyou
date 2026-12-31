@@ -56,6 +56,7 @@ export interface CtxHarness {
   completeQueue: (string | ((signal?: AbortSignal) => string | Promise<string>))[];
   confirmAnswers: boolean[];
   selectAnswers: (string | undefined)[];
+  inputAnswers: (string | undefined)[];
   cwd: string;
   sessionId: string;
 }
@@ -66,6 +67,7 @@ export interface CtxOptions {
   completeQueue?: (string | ((signal?: AbortSignal) => string | Promise<string>))[];
   confirmAnswers?: boolean[];
   selectAnswers?: (string | undefined)[];
+  inputAnswers?: (string | undefined)[];
 }
 
 export function makeCtx(opts: CtxOptions = {}): CtxHarness {
@@ -78,6 +80,7 @@ export function makeCtx(opts: CtxOptions = {}): CtxHarness {
   const completeQueue: (string | ((signal?: AbortSignal) => string | Promise<string>))[] = [...(opts.completeQueue ?? [])];
   const confirmAnswers: boolean[] = [...(opts.confirmAnswers ?? [])];
   const selectAnswers: (string | undefined)[] = [...(opts.selectAnswers ?? [])];
+  const inputAnswers: (string | undefined)[] = [...(opts.inputAnswers ?? [])];
   const model = { id: "test-model", provider: "test" };
   const ctx = {
     cwd: opts.cwd ?? process.cwd(),
@@ -108,7 +111,7 @@ export function makeCtx(opts: CtxOptions = {}): CtxHarness {
         confirmCalls.push({ title, message });
         return confirmAnswers.length > 0 ? confirmAnswers.shift() : false;
       },
-      input: async () => undefined,
+      input: async () => (inputAnswers.length > 0 ? inputAnswers.shift() : undefined),
       editor: async (title: string, prefill: string) => {
         editorCalls.push({ title, prefill });
         return prefill;
@@ -129,6 +132,7 @@ export function makeCtx(opts: CtxOptions = {}): CtxHarness {
     completeQueue,
     confirmAnswers,
     selectAnswers,
+    inputAnswers,
     cwd: opts.cwd ?? process.cwd(),
     sessionId: opts.sessionId ?? "test-session",
   };

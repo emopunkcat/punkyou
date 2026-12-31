@@ -241,3 +241,103 @@ test("unopenable store surfaces at session_start and status reports unavailable"
   const statusText = harness.notifications.map((n) => n.message).join("\n");
   assert.match(statusText, /store: unavailable/);
 });
+
+test("review walks unconfirmed records keep reject skip in order", async () => {
+  const { pi, harness, store } = setupCommands(true);
+  try {
+    const hypId = seedRecord(store, {
+      kind: "hypothesis",
+      provenance: "inferred",
+      subject: "risk tolerance",
+      relation: "is possibly",
+      value: "high",
+      content: "The user may tolerate risk.",
+      turnId: "turn-hyp",
+    });
+    const bId = seedRecord(store, {
+      subject: "topic b",
+      relation: "is",
+      value: "value b",
+      content: "Topic b is value b.",
+      turnId: "turn-b",
+    });
+    const cId = seedRecord(store, {
+      subject: "topic c",
+      relation: "is",
+      value: "value c",
+      content: "Topic c is value c.",
+      turnId: "turn-c",
+    });
+    const hyp = store.getRecord(hypId);
+    assert.ok(hyp);
+    assert.equal(hyp.status, "candidate");
+    store.db.prepare("UPDATE records SET updated_at='2026-01-01T00:00:00.000Z' WHERE id=?").run(bId);
+    store.db.prepare("UPDATE records SET updated_at='2026-01-02T00:00:00.000Z' WHERE id=?").run(cId);
+    store.db.prepare("UPDATE records SET updated_at='2026-01-03T00:00:00.000Z' WHERE id=?").run(hypId);
+    harness.selectAnswers.push("keep", "reject", "skip");
+    await pi.runCommand("review", harness.ctx);
+    assert.deepEqual(
+      harness.editorCalls.map((call) => call.title),
+      ["Review 1/3 · risk tolerance", "Review 2/3 · topic b", "Review 3/3 · topic c"],
+    );
+    const hypAfter = store.getRecord(hypId);
+    assert.ok(hypAfter);
+    assert.equal(hypAfter.status, "active");
+    assert.equal(hypAfter.current_revision?.provenance, "user-confirmed");
+    assert.equal((store.getRecord(bId) as RecordDetail).status, "rejected");
+    const cAfter = store.getRecord(cId);
+    assert.ok(cAfter);
+    assert.equal(cAfter.status, "active");
+    assert.equal(cAfter.current_revision?.provenance, "observed");
+    const text = harness.notifications.map((n) => n.message).join("\n");
+    assert.match(text, /review: kept=1 rejected=1 corrected=0 skipped=1 errors=0 remaining=0/);
+  } finally {
+    store.close();
+  }
+});
+
+test("review correct path writes user correction", async () => {
+  const { pi, harness, store } = setupCommands(true);
+  try {
+    const recordId = seedRecord(store);
+    harness.selectAnswers.push("correct");
+    harness.inputAnswers.push("spaces");
+    await pi.runCommand("review", harness.ctx);
+    const detail = store.getRecord(recordId);
+    assert.ok(detail);
+    assert.equal(detail.current_revision?.value, "spaces");
+    assert.equal(detail.current_revision?.actor, "user");
+    const text = harness.notifications.map((n) => n.message).join("\n");
+    assert.match(text, /corrected=1/);
+  } finally {
+    store.close();
+  }
+});
+
+test("review stop leaves queue untouched with remaining count", async () => {
+  const { pi, harness, store } = setupCommands(true);
+  try {
+    seedRecord(store, { subject: "topic b", content: "Topic b is value b.", turnId: "turn-b" });
+    seedRecord(store, { subject: "topic c", content: "Topic c is value c.", turnId: "turn-c" });
+    harness.selectAnswers.push("stop");
+    await pi.runCommand("review", harness.ctx);
+    assert.equal(store.listRecords({}).filter((r) => r.status === "active").length, 2);
+    const text = harness.notifications.map((n) => n.message).join("\n");
+    assert.match(text, /kept=0 rejected=0 corrected=0 skipped=0 errors=0 remaining=2/);
+  } finally {
+    store.close();
+  }
+});
+
+test("review with empty queue notifies nothing to review", async () => {
+  const { pi, harness, store } = setupCommands(true);
+  try {
+    await pi.runCommand("review", harness.ctx);
+    const text = harness.notifications.map((n) => n.message).join("\n");
+    assert.match(text, /nothing to review/);
+    assert.equal(harness.selectCalls.length, 0);
+    assert.equal(harness.editorCalls.length, 0);
+  } finally {
+    store.close();
+  }
+});

@@ -22,7 +22,7 @@ import { evaluate } from "./evaluate.ts";
 import { redact } from "./redact.ts";
 
 const USAGE =
-  "usage: /punkyou [session|status|show|confirm|correct|reject|forget|forget-all|pause|resume|optin|optout|hypotheses|why|export|retry|eval]";
+  "usage: /punkyou [session|status|show|confirm|correct|reject|forget|forget-all|pause|resume|optin|optout|review|hypotheses|why|export|retry|eval]";
 
 function hasOptOutTag(prompt: string): boolean {
   return /^\s*#(?:nomem|skip)(?=\s|$)/i.test(prompt);
@@ -567,6 +567,72 @@ export default function punkyouExtension(pi: ExtensionAPI) {
           store.setSetting("learning_enabled", "0");
           refreshStatus(ctx);
           ctx.ui.notify("user learning opted out (records kept; use forget to delete)", "info");
+          return;
+        }
+        if (sub === "review") {
+          const rankOf = (record: RecordDetail): number => (record.status === "candidate" ? 0 : 1);
+          const queue = store
+            .listRecords({})
+            .filter((record) => {
+              if (record.status !== "active" && record.status !== "candidate") return false;
+              const current = record.current_revision;
+              return current !== null && current.provenance !== "user-confirmed";
+            })
+            .sort((a, b) => {
+              if (rankOf(a) !== rankOf(b)) return rankOf(a) - rankOf(b);
+              if (a.supporting !== b.supporting) return a.supporting - b.supporting;
+              if (a.updated_at === b.updated_at) return 0;
+              return a.updated_at > b.updated_at ? 1 : -1;
+            });
+          const limitRaw = Number.parseInt(parts[1] ?? "", 10);
+          const limited = Number.isFinite(limitRaw) && limitRaw > 0 ? queue.slice(0, limitRaw) : queue;
+          if (limited.length === 0) {
+            ctx.ui.notify("nothing to review: no unconfirmed records", "info");
+            return;
+          }
+          let kept = 0;
+          let rejected = 0;
+          let corrected = 0;
+          let skipped = 0;
+          let errors = 0;
+          let processed = 0;
+          for (const record of limited) {
+            processed++;
+            const current = record.current_revision;
+            const subject = current ? current.subject : record.subject_key;
+            await ctx.ui.editor("Review " + processed + "/" + limited.length + " · " + subject, detailText(record));
+            const choice = await ctx.ui.select("Keep this record?", ["keep", "reject", "correct", "skip", "stop"]);
+            if (!choice || choice === "stop") {
+              processed--;
+              break;
+            }
+            try {
+              if (choice === "keep") {
+                store.confirmRecord(record.id);
+                kept++;
+              } else if (choice === "reject") {
+                store.rejectRecord(record.id);
+                rejected++;
+              } else if (choice === "correct") {
+                const value = await ctx.ui.input("Correct value", "new value for " + subject);
+                if (value && value.trim()) {
+                  store.correctRecord(record.id, value.trim());
+                  corrected++;
+                } else {
+                  skipped++;
+                }
+              } else {
+                skipped++;
+              }
+            } catch {
+              errors++;
+            }
+          }
+          ctx.ui.notify(
+            "review: kept=" + kept + " rejected=" + rejected + " corrected=" + corrected +
+              " skipped=" + skipped + " errors=" + errors + " remaining=" + (limited.length - processed),
+            "info",
+          );
           return;
         }
         if (sub === "hypotheses") {

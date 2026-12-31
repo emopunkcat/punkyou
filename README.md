@@ -70,6 +70,7 @@ flowchart TD
 | `/punkyou optin` | Enable. Second dialog optionally allows inference |
 | `/punkyou optout` | Disable. Records kept |
 | `/punkyou hypotheses` | Hypotheses + inferred style, with evidence counts |
+| `/punkyou review [count]` | Walk unconfirmed records one by one: keep / reject / correct / skip / stop |
 | `/punkyou why ID` | Last injections of a record |
 | `/punkyou export` | Write agent-dir export JSON, mode `0600` |
 | `/punkyou retry` | Reset failed turns, process now |
