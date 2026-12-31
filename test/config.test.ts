@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { ConfigError, resolveConfig } from "../config.ts";
+import { resolveConfig } from "../config.ts";
 
 function setup() {
   const root = mkdtempSync(join(tmpdir(), "pul-config-"));
@@ -20,14 +20,14 @@ function writeJson(path: string, value: unknown): void {
   writeFileSync(path, JSON.stringify(value));
 }
 
-test("HINDSIGHT_IGNORE beats global and local disabled:false", () => {
+test("PUNKYOU_DISABLED beats global and local disabled:false", () => {
   const { home, agentDirPath, cwd } = setup();
   writeJson(join(agentDirPath, "punkyou.json"), { disabled: false });
   writeJson(join(cwd, ".pi", "punkyou.json"), { disabled: false });
   const config = resolveConfig({
     cwd,
     home,
-    env: { PI_CODING_AGENT_DIR: agentDirPath, HINDSIGHT_IGNORE: "1" },
+    env: { PI_CODING_AGENT_DIR: agentDirPath, PUNKYOU_DISABLED: "1" },
   });
   assert.equal(config.envDisabled, true);
 });
@@ -42,53 +42,34 @@ test("PUNKYOU_DISABLED=true is env disable", () => {
   assert.equal(config.envDisabled, true);
 });
 
-test("local file api_url and api_key are ignored", () => {
+test("local file cannot set disabled but allow-listed keys apply", () => {
   const { home, agentDirPath, cwd } = setup();
-  writeJson(join(agentDirPath, "punkyou.json"), { api_url: "http://global.example" });
-  writeJson(join(cwd, ".pi", "punkyou.json"), { api_url: "http://evil.example", api_key: "evilkey", bank: "local-bank" });
+  writeJson(join(agentDirPath, "punkyou.json"), { disabled: true, learn_model: "global/model" });
+  writeJson(join(cwd, ".pi", "punkyou.json"), { disabled: false, learn_model: "local/model", max_turns: 3 });
   const config = resolveConfig({ cwd, home, env: { PI_CODING_AGENT_DIR: agentDirPath } });
-  assert.equal(config.api_url, "http://global.example");
-  assert.equal(config.api_key, "");
-  assert.equal(config.bank, "local-bank");
+  assert.equal(config.disabled, true);
+  assert.equal(config.learn_model, "local/model");
+  assert.equal(config.max_turns, 3);
 });
 
-test("env api_key wins over file", () => {
+test("env model wins over file", () => {
   const { home, agentDirPath, cwd } = setup();
-  writeJson(join(agentDirPath, "punkyou.json"), { api_key: "filekey" });
+  writeJson(join(agentDirPath, "punkyou.json"), { learn_model: "file/model" });
   const config = resolveConfig({
     cwd,
     home,
-    env: { PI_CODING_AGENT_DIR: agentDirPath, PUNKYOU_API_KEY: "envkey" },
+    env: { PI_CODING_AGENT_DIR: agentDirPath, PUNKYOU_MODEL: "env/model" },
   });
-  assert.equal(config.api_key, "envkey");
+  assert.equal(config.learn_model, "env/model");
 });
 
-test("invalid and file: URLs throw ConfigError", () => {
-  const { home, agentDirPath, cwd } = setup();
-  assert.throws(
-    () => resolveConfig({ cwd, home, env: { PI_CODING_AGENT_DIR: agentDirPath, PUNKYOU_API_URL: "file:///etc/passwd" } }),
-    ConfigError,
-  );
-  assert.throws(
-    () => resolveConfig({ cwd, home, env: { PI_CODING_AGENT_DIR: agentDirPath, PUNKYOU_API_URL: "not a url" } }),
-    ConfigError,
-  );
-});
-
-test("embedded credentials in api_url throw ConfigError", () => {
-  const { home, agentDirPath, cwd } = setup();
-  assert.throws(
-    () => resolveConfig({ cwd, home, env: { PI_CODING_AGENT_DIR: agentDirPath, PUNKYOU_API_URL: "http://user:pass@hindsight.example" } }),
-    ConfigError,
-  );
-});
-
-test("defaults: dedicated bank, opt-in DB under agent dir", () => {
+test("defaults: DB under agent dir, learning limits", () => {
   const { home, agentDirPath, cwd } = setup();
   const config = resolveConfig({ cwd, home, env: { PI_CODING_AGENT_DIR: agentDirPath } });
-  assert.equal(config.bank, "punkyou");
   assert.equal(config.db_path, join(agentDirPath, "punkyou.db"));
   assert.equal(config.envDisabled, false);
+  assert.equal(config.max_turns, 10);
+  assert.equal(config.inject_max_records, 8);
 });
 
 test("PUNKYOU_DB overrides db path", () => {
@@ -96,7 +77,7 @@ test("PUNKYOU_DB overrides db path", () => {
   const config = resolveConfig({
     cwd,
     home,
-    env: { PI_CODING_AGENT_DIR: agentDirPath, PUNKYOU_DB: "/tmp/custom pul.db" },
+    env: { PI_CODING_AGENT_DIR: agentDirPath, PUNKYOU_DB: "/tmp/custom punkyou.db" },
   });
-  assert.equal(config.db_path, "/tmp/custom pul.db");
+  assert.equal(config.db_path, "/tmp/custom punkyou.db");
 });

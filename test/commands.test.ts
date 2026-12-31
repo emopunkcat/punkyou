@@ -6,12 +6,9 @@ import { Store } from "../store.ts";
 import type { CandidateInput, RecordDetail } from "../store.ts";
 import {
   FakePi,
-  completedReceipt,
-  fakeResponse,
   loadExtension,
   makeCtx,
   setupEnv,
-  stubFetch,
 } from "./harness.ts";
 import type { CtxHarness, TempEnv } from "./harness.ts";
 
@@ -55,21 +52,18 @@ function seedRecord(store: Store, overrides: Partial<CandidateInput> = {}): stri
   return first.recordId;
 }
 
-test("status fields present and env key never appears", async () => {
-  const secretKey = "supersecretkey123456";
-  const env = setupEnv();
-  process.env.PUNKYOU_API_KEY = secretKey;
-  const pi = new FakePi();
-  const harness = makeCtx({ cwd: env.cwd });
-  loadExtension(pi);
-  await pi.runCommand("status", harness.ctx);
-  const text = harness.notifications.map((n) => n.message).join("\n");
-  assert.match(text, /opt-in:/);
-  assert.match(text, /bank: punkyou/);
-  assert.match(text, /turns:/);
-  assert.match(text, /outbox:/);
-  assert.match(text, /records:/);
-  assert.equal(text.includes(secretKey), false);
+test("status fields present", async () => {
+  const { pi, harness, store } = setupCommands(false);
+  try {
+    await pi.runCommand("status", harness.ctx);
+    const text = harness.notifications.map((n) => n.message).join("\n");
+    assert.match(text, /opt-in:/);
+    assert.match(text, /paused:/);
+    assert.match(text, /turns:/);
+    assert.match(text, /records:/);
+  } finally {
+    store.close();
+  }
 });
 
 test("optin confirm yes sets flags, second confirm controls inference", async () => {
@@ -111,7 +105,6 @@ test("pause and resume persist across store reopen", async () => {
 
 test("confirm flips provenance to user-confirmed", async () => {
   const { pi, harness, store } = setupCommands(true);
-  const stub = stubFetch(() => completedReceipt());
   try {
     const recordId = seedRecord(store);
     await pi.runCommand("confirm " + recordId.slice(0, 8), harness.ctx);
@@ -119,14 +112,12 @@ test("confirm flips provenance to user-confirmed", async () => {
     assert.ok(detail);
     assert.equal(detail.current_revision?.provenance, "user-confirmed");
   } finally {
-    stub.restore();
     store.close();
   }
 });
 
 test("correct adds revision with actor user", async () => {
   const { pi, harness, store } = setupCommands(true);
-  const stub = stubFetch(() => completedReceipt());
   try {
     const recordId = seedRecord(store);
     const before = (store.getRecord(recordId) as RecordDetail).revisions.length;
@@ -140,28 +131,24 @@ test("correct adds revision with actor user", async () => {
     assert.equal(current.provenance, "user-confirmed");
     assert.match(current.content, /spaces/);
   } finally {
-    stub.restore();
     store.close();
   }
 });
 
 test("reject excludes record from injection", async () => {
   const { pi, harness, store } = setupCommands(true);
-  const stub = stubFetch(() => completedReceipt());
   try {
     const recordId = seedRecord(store, { provenance: "user-stated" });
     await pi.runCommand("reject " + recordId.slice(0, 8), harness.ctx);
     assert.equal((store.getRecord(recordId) as RecordDetail).status, "rejected");
     assert.equal(store.listActiveForInjection({ cwd: "/anywhere" }).length, 0);
   } finally {
-    stub.restore();
     store.close();
   }
 });
 
-test("forget requires confirm and leaves deletions row plus delete op", async () => {
+test("forget requires confirm and hard-deletes record", async () => {
   const { pi, harness, store } = setupCommands(true);
-  const stub = stubFetch((call) => (call.method === "DELETE" ? fakeResponse(200, {}) : completedReceipt()));
   try {
     const recordId = seedRecord(store);
     harness.confirmAnswers.push(false);
@@ -170,13 +157,8 @@ test("forget requires confirm and leaves deletions row plus delete op", async ()
     harness.confirmAnswers.push(true);
     await pi.runCommand("forget " + recordId.slice(0, 8), harness.ctx);
     assert.equal(store.getRecord(recordId), null);
-    const outbox = store.listOutboxForRecord(recordId);
-    const deleteRow = outbox.find((row) => row.op === "delete");
-    assert.ok(deleteRow);
-    assert.equal(deleteRow.document_id.startsWith("punkyou-"), true);
-    assert.equal(store.deletionStatus(deleteRow.document_id), "done");
+    assert.equal(store.listRecords({}).length, 0);
   } finally {
-    stub.restore();
     store.close();
   }
 });

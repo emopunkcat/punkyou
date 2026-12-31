@@ -3,15 +3,13 @@
  * + busy_timeout + foreign_keys. All mutations run in BEGIN IMMEDIATE
  * transactions; revision inserts verify revision_no = current+1.
  *
- * SQLite is the source of truth. Hindsight is only a projection via the
- * outbox table; injection never reads Hindsight.
+ * SQLite is the only store. Injection reads records directly.
  */
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { redact, redactTruncate } from "./redact.ts";
-import { buildRetainItem, documentIdFor } from "./hindsight.ts";
 
 export class RevisionConflict extends Error {}
 
@@ -110,21 +108,6 @@ export interface TurnRow {
   processed_at: string | null;
 }
 
-export interface OutboxRow {
-  id: string;
-  record_id: string | null;
-  revision_no: number | null;
-  op: string;
-  document_id: string;
-  payload_json: string;
-  status: string;
-  attempts: number;
-  next_retry_at: string | null;
-  last_error: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
 export interface InjectionRow {
   id: string;
   record_id: string;
@@ -146,7 +129,6 @@ export interface RecordDetail {
   hypothesis: number;
   created_at: string;
   updated_at: string;
-  document_id: string;
   current_revision: RevisionRow | null;
   revisions: RevisionRow[];
   evidence: EvidenceRow[];
@@ -222,22 +204,12 @@ CREATE TABLE IF NOT EXISTS turns (
   created_at TEXT NOT NULL, processed_at TEXT,
   UNIQUE(session_id, seq)
 );
-CREATE TABLE IF NOT EXISTS outbox (
-  id TEXT PRIMARY KEY, record_id TEXT, revision_no INTEGER, op TEXT NOT NULL,
-  document_id TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL,
-  attempts INTEGER NOT NULL, next_retry_at TEXT, last_error TEXT,
-  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS injections (
   id TEXT PRIMARY KEY, record_id TEXT NOT NULL, revision_no INTEGER NOT NULL,
   turn_seq INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS deletions (
-  document_id TEXT PRIMARY KEY, deleted_at TEXT NOT NULL, hindsight_status TEXT NOT NULL
-);
 CREATE INDEX IF NOT EXISTS idx_evidence_record ON evidence(record_id);
-CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_turns_status ON turns(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_revisions_record ON revisions(record_id, revision_no);
 `;
@@ -280,6 +252,8 @@ export class Store {
     db.exec("PRAGMA busy_timeout=5000");
     db.exec("PRAGMA foreign_keys=ON");
     db.exec(SCHEMA);
+    db.exec("DROP TABLE IF EXISTS outbox");
+    db.exec("DROP TABLE IF EXISTS deletions");
     try { chmodSync(this.dbPath, 0o600); } catch { /* best effort */ }
     const meta = db.prepare("SELECT value FROM settings WHERE key='schema_version'").get() as { value: string } | undefined;
     if (!meta) {
@@ -497,30 +471,6 @@ export class Store {
     return { supporting: Number(sup.c), contrary: Number(con.c), distinctSupportingTurns: Number(distinct.c) };
   }
 
-  queueRetain(record: RecordRow, revision: RevisionRow, prev: RevisionRow | null, now: string): void {
-    const payload = buildRetainItem({
-      lineageKey: record.lineage_key,
-      recordId: record.id,
-      revisionNo: revision.revision_no,
-      previousRevisionNo: prev ? prev.revision_no : null,
-      previousContentHash: prev ? prev.content_hash : null,
-      content: revision.content,
-      kind: record.kind,
-      provenance: revision.provenance,
-      subject: revision.subject,
-      relation: revision.relation,
-      scope: record.scope_key === "global" ? "global" : "project",
-      timestamp: revision.created_at,
-    });
-    this.db.prepare("INSERT INTO outbox(id,record_id,revision_no,op,document_id,payload_json,status,attempts,next_retry_at,last_error,created_at,updated_at) VALUES(?,?,?,?,?,?,'pending',0,NULL,NULL,?,?)")
-      .run(randomUUID(), record.id, revision.revision_no, "retain", payload.document_id, JSON.stringify(payload), now, now);
-  }
-
-  queueDelete(recordId: string | null, documentId: string, now: string): void {
-    this.db.prepare("INSERT INTO outbox(id,record_id,revision_no,op,document_id,payload_json,status,attempts,next_retry_at,last_error,created_at,updated_at) VALUES(?,?,NULL,'delete',?,?,'pending',0,NULL,NULL,?,?)")
-      .run(randomUUID(), recordId, documentId, JSON.stringify({ document_id: documentId }), now, now);
-  }
-
   touchRecord(recordId: string, status: string | null, now: string): void {
     if (status) {
       this.db.prepare("UPDATE records SET status=?, updated_at=? WHERE id=?").run(status, now, recordId);
@@ -579,7 +529,6 @@ export class Store {
       let outcome = "duplicate";
       if (existing.status === "active" && current.provenance !== "user-confirmed" && counts.contrary >= 1 && counts.contrary >= counts.supporting) {
         this.touchRecord(existing.id, "candidate", now);
-        this.queueDelete(existing.id, documentIdFor(lineageKey), now);
         outcome = "duplicate";
       }
       return { recordId: existing.id, revisionNo: current.revision_no, outcome, lineageKey };
@@ -604,12 +553,11 @@ export class Store {
         return { recordId: existing.id, revisionNo: revision.revision_no, outcome: "duplicate", lineageKey };
       }
       if (hypLike) {
-        const promoted = this.maybePromoteHypothesis(this.getRecordRow(existing.id) as RecordRow, revision, now, true);
+        const promoted = this.maybePromoteHypothesis(this.getRecordRow(existing.id) as RecordRow, revision, now);
         return { recordId: existing.id, revisionNo: revision.revision_no, outcome: promoted ? "revised" : "held-candidate", lineageKey };
       }
       const fresh = this.getRecordRow(existing.id) as RecordRow;
       this.touchRecord(fresh.id, "active", now);
-      this.queueRetain(fresh, revision, current, now);
       return { recordId: existing.id, revisionNo: revision.revision_no, outcome: "revised", lineageKey };
     }
 
@@ -623,27 +571,21 @@ export class Store {
     });
     this.insertEvidence(recordId, 1, turnId, sessionId, stance, quote, now);
     if (status === "active") {
-      this.queueRetain(this.getRecordRow(recordId) as RecordRow, revision, null, now);
       return { recordId, revisionNo: 1, outcome: "created", lineageKey };
     }
     return { recordId, revisionNo: 1, outcome: "held-candidate", lineageKey };
   }
 
   /** Promote a candidate hypothesis-like record once distinct supporting turns reach 2 and contrary stays below supporting. Inside a tx. Returns true when promoted (or already active). */
-  maybePromoteHypothesis(record: RecordRow, latestRevision: RevisionRow, now: string, queueLatest = false): boolean {
+  maybePromoteHypothesis(record: RecordRow, latestRevision: RevisionRow, now: string): boolean {
     if (record.status === "rejected" || record.status === "expired") return false;
     if (!isHypothesisLike(record.kind, latestRevision.provenance)) return false;
     const counts = this.evidenceCounts(record.id);
     if (counts.distinctSupportingTurns >= 2 && counts.supporting > counts.contrary) {
       if (record.status === "candidate") {
         this.touchRecord(record.id, "active", now);
-        const fresh = this.getRecordRow(record.id) as RecordRow;
-        const prevNo = latestRevision.revision_no - 1;
-        const prev = prevNo >= 1 ? this.revisionByNo(record.id, prevNo) : null;
-        this.queueRetain(fresh, latestRevision, prev, now);
         return true;
       }
-      if (queueLatest && record.status === "candidate") return true;
       return record.status === "active";
     }
     return false;
@@ -685,7 +627,6 @@ export class Store {
       });
       revisionNo = revision.revision_no;
       this.touchRecord(recordId, "active", now);
-      this.queueRetain(this.getRecordRow(recordId) as RecordRow, revision, current, now);
     });
     return { recordId, revisionNo };
   }
@@ -703,10 +644,7 @@ export class Store {
       const current = this.currentRevision(recordId) as RevisionRow;
       revisionNo = current.revision_no;
       this.db.prepare("UPDATE revisions SET provenance='user-confirmed' WHERE id=?").run(current.id);
-      const updated = this.revisionByNo(recordId, current.revision_no) as RevisionRow;
-      const prev = current.revision_no > 1 ? this.revisionByNo(recordId, current.revision_no - 1) : null;
       if (record.status === "candidate") this.touchRecord(recordId, "active", now);
-      this.queueRetain(this.getRecordRow(recordId) as RecordRow, updated, prev, now);
     });
     return { recordId, revisionNo };
   }
@@ -716,50 +654,37 @@ export class Store {
     if (!recordId) throw new Error("record not found: " + idOrPrefix);
     const now = new Date().toISOString();
     this.runTx(() => {
-      const record = this.getRecordRow(recordId) as RecordRow;
       this.touchRecord(recordId, "rejected", now);
-      this.queueDelete(recordId, documentIdFor(record.lineage_key), now);
     });
     return { recordId };
   }
 
-  forgetOneInsideTx(record: RecordRow, now: string): string {
-    const documentId = documentIdFor(record.lineage_key);
+  forgetOneInsideTx(record: RecordRow): void {
     this.db.prepare("DELETE FROM evidence WHERE record_id=?").run(record.id);
     this.db.prepare("DELETE FROM revisions WHERE record_id=?").run(record.id);
-    this.db.prepare("DELETE FROM outbox WHERE record_id=? AND status IN ('pending','accepted')").run(record.id);
     this.db.prepare("DELETE FROM records WHERE id=?").run(record.id);
-    this.db.prepare("INSERT INTO deletions(document_id,deleted_at,hindsight_status) VALUES(?,?, 'pending') ON CONFLICT(document_id) DO UPDATE SET deleted_at=excluded.deleted_at, hindsight_status='pending'")
-      .run(documentId, now);
-    this.queueDelete(record.id, documentId, now);
-    return documentId;
   }
 
-  forgetRecord(idOrPrefix: string): string[] {
+  forgetRecord(idOrPrefix: string): number {
     const recordId = this.resolveRecordId(idOrPrefix);
     if (!recordId) throw new Error("record not found: " + idOrPrefix);
-    const now = new Date().toISOString();
-    const out: string[] = [];
     this.runTx(() => {
       const record = this.getRecordRow(recordId) as RecordRow;
-      out.push(this.forgetOneInsideTx(record, now));
+      this.forgetOneInsideTx(record);
     });
-    return out;
+    return 1;
   }
 
-  forgetAll(): string[] {
-    const now = new Date().toISOString();
-    const out: string[] = [];
+  forgetAll(): number {
+    let count = 0;
     this.runTx(() => {
       const rows = this.db.prepare("SELECT * FROM records ORDER BY created_at ASC").all() as unknown as RecordRow[];
-      for (const record of rows) out.push(this.forgetOneInsideTx(record, now));
+      for (const record of rows) {
+        this.forgetOneInsideTx(record);
+        count++;
+      }
     });
-    return out;
-  }
-
-  deletionStatus(documentId: string): string | null {
-    const row = this.db.prepare("SELECT hindsight_status FROM deletions WHERE document_id=?").get(documentId) as { hindsight_status: string } | undefined;
-    return row ? row.hindsight_status : null;
+    return count;
   }
 
   expireSweep(nowIso?: string): number {
@@ -804,7 +729,6 @@ export class Store {
       hypothesis: record.hypothesis,
       created_at: record.created_at,
       updated_at: record.updated_at,
-      document_id: documentIdFor(record.lineage_key),
       current_revision: revisions.length > 0 ? revisions[revisions.length - 1] ?? null : null,
       revisions,
       evidence,
@@ -836,60 +760,7 @@ export class Store {
     return rows.map((row) => this.toDetail(row));
   }
 
-  // ---- Outbox helpers (used by hindsight.ts drain) ----
-
-  listOutboxDrainable(limit: number, nowIso?: string): OutboxRow[] {
-    const now = nowIso ?? new Date().toISOString();
-    return this.db.prepare(
-      "SELECT * FROM outbox WHERE status IN ('pending','accepted') AND (next_retry_at IS NULL OR next_retry_at < ? OR status='accepted') ORDER BY created_at ASC, rowid ASC LIMIT ?",
-    ).all(now, limit) as unknown as OutboxRow[];
-  }
-
-  updateOutbox(id: string, status: string, attempts: number, lastError: string | null, nextRetryAt: string | null): void {
-    this.db.prepare("UPDATE outbox SET status=?, attempts=?, last_error=?, next_retry_at=?, updated_at=? WHERE id=?")
-      .run(status, attempts, lastError, nextRetryAt, new Date().toISOString(), id);
-  }
-
-  deleteOutboxRow(id: string): void {
-    this.db.prepare("DELETE FROM outbox WHERE id=?").run(id);
-  }
-
-  getCurrentRevisionNo(recordId: string | null): number | null {
-    if (!recordId) return null;
-    const current = this.currentRevision(recordId);
-    return current ? current.revision_no : null;
-  }
-
-  markDeletionDone(documentId: string): void {
-    this.db.prepare("UPDATE deletions SET hindsight_status='done' WHERE document_id=?").run(documentId);
-  }
-
-  markDeletionFailed(documentId: string): void {
-    this.db.prepare("UPDATE deletions SET hindsight_status='failed' WHERE document_id=?").run(documentId);
-  }
-
-  /** Make pending outbox rows due now (used by /punkyou retry) and revive dead rows. */
-  resetOutboxForRetry(): number {
-    const result = this.db.prepare("UPDATE outbox SET status='pending', attempts=0, next_retry_at=NULL, last_error=NULL WHERE status='dead'").run();
-    this.db.prepare("UPDATE outbox SET next_retry_at=NULL WHERE status='pending'").run();
-    return Number(result.changes);
-  }
-
-  resetDeadOutbox(): number {
-    const result = this.db.prepare("UPDATE outbox SET status='pending', attempts=0, next_retry_at=NULL, last_error=NULL WHERE status='dead'").run();
-    return Number(result.changes);
-  }
-
-  listOutboxForRecord(recordId: string): OutboxRow[] {
-    return this.db.prepare("SELECT * FROM outbox WHERE record_id=? ORDER BY created_at ASC, rowid ASC").all(recordId) as unknown as OutboxRow[];
-  }
-
-  lastOutboxError(): string | null {
-    const row = this.db.prepare("SELECT last_error FROM outbox WHERE last_error IS NOT NULL ORDER BY updated_at DESC LIMIT 1").get() as { last_error: string } | undefined;
-    return row ? row.last_error : null;
-  }
-
-  counts(): { turns: { [key: string]: number }; outbox: { [key: string]: number }; records: { [key: string]: number }; records_by_kind: { [key: string]: number } } {
+  counts(): { turns: { [key: string]: number }; records: { [key: string]: number }; records_by_kind: { [key: string]: number } } {
     const groupCounts = (sql: string): { [key: string]: number } => {
       const out: { [key: string]: number } = {};
       const rows = this.db.prepare(sql).all() as { k: string; c: number }[];
@@ -898,7 +769,6 @@ export class Store {
     };
     return {
       turns: groupCounts("SELECT status AS k, COUNT(*) AS c FROM turns GROUP BY status"),
-      outbox: groupCounts("SELECT status AS k, COUNT(*) AS c FROM outbox GROUP BY status"),
       records: groupCounts("SELECT status AS k, COUNT(*) AS c FROM records GROUP BY status"),
       records_by_kind: groupCounts("SELECT kind AS k, COUNT(*) AS c FROM records GROUP BY kind"),
     };

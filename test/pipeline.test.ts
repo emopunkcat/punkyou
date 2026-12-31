@@ -4,17 +4,13 @@ import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Store } from "../store.ts";
 import type { CandidateInput, RecordDetail, TurnRow } from "../store.ts";
-import { HindsightClient, drainOutbox } from "../hindsight.ts";
 import {
   FakePi,
-  completedReceipt,
   driveTurn,
-  fakeResponse,
   jsonText,
   loadExtension,
   makeCtx,
   setupEnv,
-  stubFetch,
 } from "./harness.ts";
 import type { CtxHarness, TempEnv } from "./harness.ts";
 
@@ -119,7 +115,6 @@ test("restart recovers processing turns via session_start", async () => {
 
 test("re-running extraction over same turns yields zero new records", async () => {
   const { pi, harness, store } = setupPipeline([tabsCandidateJson()]);
-  const stub = stubFetch(() => completedReceipt());
   try {
     const seeded = seedTurn(store, "Always use tabs in Go files please", "done");
     await pi.runCommand("session", harness.ctx);
@@ -131,7 +126,6 @@ test("re-running extraction over same turns yields zero new records", async () =
     assert.equal(records.length, 1);
     assert.equal((records[0] as RecordDetail).revisions.length, 1);
   } finally {
-    stub.restore();
     store.close();
   }
 });
@@ -144,112 +138,6 @@ test("nomem turn is never captured", async () => {
   assert.equal(Object.keys(turns).length, 0);
   assert.equal(harness.completeCalls.length, 0);
   store.close();
-});
-
-test("HTTP 500 leaves outbox pending; retry completes it", async () => {
-  const { pi, harness, store } = setupPipeline([tabsCandidateJson()]);
-  let failing = true;
-  const stub = stubFetch(() => (failing ? fakeResponse(500, {}) : completedReceipt()));
-  try {
-    seedTurn(store, "Always use tabs in Go files please", "done");
-    await pi.runCommand("session", harness.ctx);
-    const records = store.listRecords({});
-    assert.equal(records.length, 1);
-    assert.equal((records[0] as RecordDetail).status, "active");
-    assert.equal(store.counts().outbox.pending, 1);
-    assert.match(store.lastOutboxError() ?? "", /HTTP 500/);
-    failing = false;
-    await pi.runCommand("retry", harness.ctx);
-    assert.equal(store.counts().outbox.completed, 1);
-    assert.equal(store.counts().outbox.pending ?? 0, 0);
-  } finally {
-    stub.restore();
-    store.close();
-  }
-});
-
-test("202 Submitted is accepted not completed until GET verify matches", async () => {
-  const env = setupEnv();
-  const store = new Store(env.dbPath);
-  try {
-    store.applyCandidates(
-      [
-        {
-          content: TABS_CONTENT,
-          kind: "preference",
-          subject: "Go indentation",
-          relation: "is",
-          value: "tabs",
-          scope: "global",
-          provenance: "user-stated",
-          quote: "Always use tabs in Go files",
-          stance: "supporting",
-          turnId: "turn-1",
-          sessionId: "s1",
-        },
-      ],
-      [],
-      {},
-    );
-    const client = new HindsightClient({ api_url: "http://hindsight.test", api_key: "testkey", bank: "punkyou" });
-    const stub = stubFetch((call) => {
-      if (call.method === "POST") return fakeResponse(202, { async: true });
-      return fakeResponse(200, { document: { content: TABS_CONTENT } });
-    });
-    try {
-      const first = await drainOutbox(store, client);
-      assert.equal(first.accepted, 1);
-      assert.equal(store.counts().outbox.accepted, 1);
-      assert.equal(store.counts().outbox.completed ?? 0, 0);
-      const second = await drainOutbox(store, client);
-      assert.equal(second.completed, 1);
-      assert.equal(store.counts().outbox.completed, 1);
-      assert.equal(store.counts().outbox.accepted ?? 0, 0);
-    } finally {
-      stub.restore();
-    }
-  } finally {
-    store.close();
-  }
-});
-
-test("rev1 and rev2 outbox rows drained together send only rev2", async () => {
-  const env = setupEnv();
-  const store = new Store(env.dbPath);
-  try {
-    const base: CandidateInput = {
-      content: TABS_CONTENT,
-      kind: "preference",
-      subject: "Go indentation",
-      relation: "is",
-      value: "tabs",
-      scope: "global",
-      provenance: "user-stated",
-      quote: "Always use tabs in Go files",
-      stance: "supporting",
-      turnId: "turn-1",
-      sessionId: "s1",
-    };
-    store.applyCandidates([base], [], {});
-    store.applyCandidates([{ ...base, value: "spaces", content: SPACES_CONTENT, turnId: "turn-2" }], [], {});
-    assert.equal(store.counts().outbox.pending, 2);
-    const posts: string[] = [];
-    const client = new HindsightClient(
-      { api_url: "http://hindsight.test", api_key: "testkey", bank: "punkyou" },
-      (async (_url: unknown, init?: { body?: unknown }) => {
-        posts.push(typeof init?.body === "string" ? init.body : "");
-        return completedReceipt();
-      }) as typeof fetch,
-    );
-    const summary = await drainOutbox(store, client);
-    assert.equal(summary.completed, 1);
-    assert.equal(posts.length, 1);
-    assert.match(posts[0] ?? "", /spaces/);
-    assert.equal((posts[0] ?? "").includes("prefers tabs"), false);
-    assert.equal(store.counts().outbox.completed, 1);
-  } finally {
-    store.close();
-  }
 });
 
 test("shutdown budget aborts in-flight worker and turns remain recoverable", async () => {
@@ -294,7 +182,6 @@ test("shutdown budget aborts in-flight worker and turns remain recoverable", asy
 
 test("aborted run preserves captured turn and extracts its correction", async () => {
   const { pi, harness, store } = setupPipeline([tabsCandidateJson()]);
-  const stub = stubFetch(() => completedReceipt());
   try {
     await pi.emit(
       "before_agent_start",
@@ -307,7 +194,6 @@ test("aborted run preserves captured turn and extracts its correction", async ()
     assert.equal(store.counts().turns.done, 1);
     assert.equal(store.listRecords({}).length, 1);
   } finally {
-    stub.restore();
     store.close();
   }
 });
@@ -377,49 +263,6 @@ test("shutdown bounded when provider ignores abort; late settlement after shutdo
     assert.equal(check.listRecords({}).length, 0);
   } finally {
     check.close();
-  }
-});
-
-test("drain stops cleanly when store closes during in-flight retain", async () => {
-  const env = setupEnv();
-  const store = new Store(env.dbPath);
-  try {
-    store.applyCandidates(
-      [
-        {
-          content: TABS_CONTENT,
-          kind: "preference",
-          subject: "Go indentation",
-          relation: "is",
-          value: "tabs",
-          scope: "global",
-          provenance: "user-stated",
-          quote: "Always use tabs in Go files",
-          stance: "supporting",
-          turnId: "turn-1",
-          sessionId: "s1",
-        },
-      ],
-      [],
-      {},
-    );
-    const client = new HindsightClient(
-      { api_url: "http://hindsight.test", api_key: "testkey", bank: "punkyou" },
-      (async () => {
-        store.close();
-        return completedReceipt();
-      }) as unknown as typeof fetch,
-    );
-    const summary = await drainOutbox(store, client);
-    assert.equal(summary.completed, 0);
-  } finally {
-    store.close();
-  }
-  const reopened = new Store(env.dbPath);
-  try {
-    assert.equal(reopened.counts().outbox.pending, 1);
-  } finally {
-    reopened.close();
   }
 });
 

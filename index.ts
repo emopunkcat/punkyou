@@ -3,24 +3,20 @@
  *
  * Pipeline: durable capture (redacted turns in SQLite) -> background worker
  * (model extraction + deterministic provenance gates) -> transactional
- * records/revisions/evidence -> Hindsight outbox projection -> scoped
- * injection into later turns. SQLite is canonical; Hindsight is a projection
- * and is never read for injection. Learning is OFF until /punkyou optin.
- * HINDSIGHT_IGNORE/PUNKYOU_DISABLED env disable wins over every file.
- * Live Hindsight retain/recall/delete is unverified (HTTP 402 reported):
- * outbox rows stay visibly pending instead of false-success.
+ * records/revisions/evidence in SQLite -> scoped injection into later
+ * turns. SQLite is the only store. Learning is OFF until /punkyou optin.
+ * PUNKYOU_DISABLED env disable wins over every file.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { appendFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { agentDir, ConfigError, resolveConfig } from "./config.ts";
+import { agentDir, resolveConfig } from "./config.ts";
 import type { PunkyouConfig } from "./config.ts";
 import { Store } from "./store.ts";
 import type { RecordDetail } from "./store.ts";
 import { extractCandidates, ExtractionError } from "./learning.ts";
 import type { ModelCaller } from "./learning.ts";
-import { HindsightClient, drainOutbox } from "./hindsight.ts";
 import { recordInjections, renderBlock, selectForInjection } from "./inject.ts";
 import { evaluate } from "./evaluate.ts";
 import { redact } from "./redact.ts";
@@ -71,14 +67,6 @@ function lastUserPrompt(messages: unknown[]): string {
   return "";
 }
 
-function originOf(url: string): string {
-  try {
-    return new URL(url).origin;
-  } catch {
-    return "invalid";
-  }
-}
-
 function registerLearnOnly(pi: ExtensionAPI, message: string): void {
   pi.registerCommand("punkyou", {
     description: "punkyou (unavailable)",
@@ -97,31 +85,12 @@ interface WorkerSummary {
 }
 
 export default function punkyouExtension(pi: ExtensionAPI) {
-  let config: PunkyouConfig;
-  try {
-    config = resolveConfig();
-  } catch (error) {
-    const message = error instanceof ConfigError ? error.message : String(error);
-    registerLearnOnly(pi, "punkyou config error: " + message + " Learning is off.");
-    return;
-  }
+  const config: PunkyouConfig = resolveConfig();
   if (config.envDisabled) {
-    registerLearnOnly(pi, "punkyou disabled by environment (HINDSIGHT_IGNORE or PUNKYOU_DISABLED). Learning is off.");
+    registerLearnOnly(pi, "punkyou disabled by environment (PUNKYOU_DISABLED). Learning is off.");
     return;
   }
-  let store: Store;
-  try {
-    store = new Store(config.db_path, { turnCharLimit: config.turn_char_limit });
-  } catch (error) {
-    registerLearnOnly(
-      pi,
-      "punkyou: SQLite store unavailable on this runtime or failed to open: " +
-        (error instanceof Error ? error.message : String(error)),
-    );
-    return;
-  }
-
-  const client = new HindsightClient(config);
+  const store = new Store(config.db_path, { turnCharLimit: config.turn_char_limit });
   let storeClosed = false;
   let storeUnavailable = false;
   let pendingTurnId: string | undefined;
@@ -197,7 +166,7 @@ export default function punkyouExtension(pi: ExtensionAPI) {
     activeWorkerController = controller;
     let unlink: () => void = () => undefined;
     if (signal) unlink = linkSignal(signal, controller);
-    workerPromise = (async (): Promise<WorkerSummary> => {
+    const promise = (async (): Promise<WorkerSummary> => {
       const summary: WorkerSummary = { kept: 0, duplicates: 0, held: 0, dropped: 0, batches: 0 };
       try {
         while (true) {
@@ -231,7 +200,6 @@ export default function punkyouExtension(pi: ExtensionAPI) {
               else summary.dropped++;
             }
             store.markTurnsDone(ids);
-            await drainOutbox(store, client, controller.signal);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             if (storeClosed) {
@@ -251,11 +219,15 @@ export default function punkyouExtension(pi: ExtensionAPI) {
       } finally {
         unlink();
         if (activeWorkerController === controller) activeWorkerController = undefined;
-        workerPromise = undefined;
       }
       return summary;
     })();
-    return workerPromise;
+    workerPromise = promise;
+    const clearWorkerSlot = () => {
+      if (workerPromise === promise) workerPromise = undefined;
+    };
+    void promise.then(clearWorkerSlot, clearWorkerSlot);
+    return promise;
   };
 
   const kickWorker = (ctx: ExtensionContext): void => {
@@ -381,11 +353,7 @@ export default function punkyouExtension(pi: ExtensionAPI) {
       activeWorkerController?.abort();
     }, config.shutdown_budget_ms);
     timer.unref?.();
-    const work = (async () => {
-      await runWorker(ctx, controller.signal);
-      if (storeClosed) return;
-      await drainOutbox(store, client, controller.signal);
-    })();
+    const work = runWorker(ctx, controller.signal);
     // Bound shutdown by the budget itself, not only by abort signals: a
     // provider that ignores cancellation must not hang shutdown. Whatever
     // is still processing stays recoverable via recoverProcessing.
@@ -413,7 +381,6 @@ export default function punkyouExtension(pi: ExtensionAPI) {
     lines.push("kind: " + detail.kind + "  status: " + detail.status);
     lines.push("scope: " + (detail.scope_key === "global" ? "global" : "this project (" + detail.scope_key + ")"));
     lines.push("subject_key: " + detail.subject_key + "  relation_key: " + detail.relation_key);
-    lines.push("document_id: " + detail.document_id);
     lines.push("supporting_evidence: " + detail.supporting + "  contrary_evidence: " + detail.contrary);
     lines.push("");
     lines.push("Revisions:");
@@ -429,13 +396,6 @@ export default function punkyouExtension(pi: ExtensionAPI) {
     if (detail.evidence.length === 0) lines.push("- (none)");
     for (const item of detail.evidence) {
       lines.push("- [" + item.stance + "] " + item.quote + " (rev" + item.revision_no + ", turn=" + item.turn_id + ", at=" + item.created_at + ")");
-    }
-    lines.push("");
-    lines.push("Outbox:");
-    const outboxRows = store.listOutboxForRecord(detail.id);
-    if (outboxRows.length === 0) lines.push("- (none)");
-    for (const row of outboxRows) {
-      lines.push("- " + row.op + " rev" + row.revision_no + " status=" + row.status + " attempts=" + row.attempts + (row.last_error ? " error=" + row.last_error : ""));
     }
     return lines.join("\n");
   };
@@ -508,15 +468,13 @@ export default function punkyouExtension(pi: ExtensionAPI) {
             ctx.ui.notify("user learning store closed by shutdown; pending work remains recoverable on next session", "warning");
             return;
           }
-          await drainOutbox(store, client);
           const counts = store.counts();
           ctx.ui.notify(
             "kept=" + summary.kept +
               " duplicates=" + summary.duplicates +
               " held=" + (counts.records.candidate ?? 0) +
               " pending=" + (counts.turns.pending ?? 0) +
-              " failed=" + (counts.turns.failed ?? 0) +
-              " outbox_pending=" + (counts.outbox.pending ?? 0),
+              " failed=" + (counts.turns.failed ?? 0),
             "info",
           );
           return;
@@ -530,24 +488,15 @@ export default function punkyouExtension(pi: ExtensionAPI) {
             "paused: " + settings.paused,
             "allow_inference: " + settings.allow_inference + "  apply_hypotheses: " + settings.apply_hypotheses,
             "env_disabled: " + config.envDisabled + "  file_disabled: " + config.disabled,
-            "bank: " + config.bank + "  api_url: " + originOf(config.api_url),
           ];
-          if (config.bank === "hermes") {
-            lines.push("warning: bank 'hermes' is shared with pi-hindsight recall; duplicate injection is possible. Use a dedicated bank (default 'punkyou').");
-          }
           lines.push(
             "turns: pending=" + (counts.turns.pending ?? 0) + " processing=" + (counts.turns.processing ?? 0) +
               " incomplete=" + (counts.turns.incomplete ?? 0) + " failed=" + (counts.turns.failed ?? 0) + " done=" + (counts.turns.done ?? 0),
           );
           lines.push(
-            "outbox: pending=" + (counts.outbox.pending ?? 0) + " accepted=" + (counts.outbox.accepted ?? 0) +
-              " completed=" + (counts.outbox.completed ?? 0) + " failed=" + (counts.outbox.failed ?? 0) + " dead=" + (counts.outbox.dead ?? 0),
-          );
-          lines.push(
             "records: active=" + (counts.records.active ?? 0) + " candidate=" + (counts.records.candidate ?? 0) +
               " rejected=" + (counts.records.rejected ?? 0) + " expired=" + (counts.records.expired ?? 0),
           );
-          lines.push("last_outbox_error: " + (store.lastOutboxError() ?? "none"));
           ctx.ui.notify(lines.join("\n"), "info");
           return;
         }
@@ -573,21 +522,17 @@ export default function punkyouExtension(pi: ExtensionAPI) {
         }
         if (sub === "forget") {
           if (!idArg) { ctx.ui.notify("usage: /punkyou forget " + USAGE, "error"); return; }
-          const ok = await ctx.ui.confirm("Forget this record?", "Permanently delete the local record, revisions and evidence, and queue deletion of its Hindsight document.");
+          const ok = await ctx.ui.confirm("Forget this record?", "Permanently delete the local record, revisions and evidence.");
           if (!ok) { ctx.ui.notify("forget cancelled", "info"); return; }
-          const documentIds = store.forgetRecord(idArg);
-          await drainOutbox(store, client);
-          const status = documentIds.map((id) => store.deletionStatus(id) ?? "pending")[0] ?? "pending";
-          ctx.ui.notify("local: deleted " + documentIds.length + " record(s); Hindsight deletion " + status, "info");
+          const deleted = store.forgetRecord(idArg);
+          ctx.ui.notify("local: deleted " + deleted + " record(s)", "info");
           return;
         }
         if (sub === "forget-all") {
-          const ok = await ctx.ui.confirm("Forget all records?", "Permanently delete ALL local learned records and queue deletion of their Hindsight documents.");
+          const ok = await ctx.ui.confirm("Forget all records?", "Permanently delete ALL local learned records.");
           if (!ok) { ctx.ui.notify("forget cancelled", "info"); return; }
-          const documentIds = store.forgetAll();
-          await drainOutbox(store, client);
-          const allDone = documentIds.every((id) => store.deletionStatus(id) === "done");
-          ctx.ui.notify("local: deleted " + documentIds.length + " record(s); Hindsight deletion " + (allDone ? "done" : "pending"), "info");
+          const deleted = store.forgetAll();
+          ctx.ui.notify("local: deleted " + deleted + " record(s)", "info");
           return;
         }
         if (sub === "pause") {
@@ -605,7 +550,7 @@ export default function punkyouExtension(pi: ExtensionAPI) {
         if (sub === "optin") {
           const ok = await ctx.ui.confirm(
             "Enable user learning?",
-            "Capture redacted turns, store durable preferences/decisions in a local SQLite profile, project them to the Hindsight bank '" + config.bank + "', and inject relevant records into later prompts. Pause, opt out, export or forget at any time.",
+            "Capture redacted turns, store durable preferences/decisions in a local SQLite profile, and inject relevant records into later prompts. Pause, opt out, export or forget at any time.",
           );
           if (!ok) { ctx.ui.notify("user learning remains off", "info"); return; }
           store.setSetting("learning_enabled", "1");
@@ -654,18 +599,15 @@ export default function punkyouExtension(pi: ExtensionAPI) {
         if (sub === "export") { doExport(ctx); return; }
         if (sub === "retry") {
           const turnsReset = store.resetFailedTurns();
-          const outboxReset = store.resetOutboxForRetry();
           await runWorker(ctx);
           if (storeClosed) {
             ctx.ui.notify("user learning store closed by shutdown; pending work remains recoverable on next session", "warning");
             return;
           }
-          await drainOutbox(store, client);
           const counts = store.counts();
           ctx.ui.notify(
-            "retry: turns_reset=" + turnsReset + " outbox_reset=" + outboxReset +
-              " pending=" + (counts.turns.pending ?? 0) + " failed=" + (counts.turns.failed ?? 0) +
-              " outbox_pending=" + (counts.outbox.pending ?? 0),
+            "retry: turns_reset=" + turnsReset +
+              " pending=" + (counts.turns.pending ?? 0) + " failed=" + (counts.turns.failed ?? 0),
             "info",
           );
           return;

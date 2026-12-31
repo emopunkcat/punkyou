@@ -10,5 +10,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["index.ts", "config.ts", "redact.ts", "store.ts", "learning.ts", "hindsight.ts", "inject.ts", "evaluate.ts", "test/**/*.ts"]
+  "include": ["index.ts", "config.ts", "redact.ts", "store.ts", "learning.ts", "inject.ts", "evaluate.ts", "test/**/*.ts"]
 }

@@ -4,13 +4,11 @@ import { Store } from "../store.ts";
 import type { CandidateInput, RecordDetail } from "../store.ts";
 import {
   FakePi,
-  completedReceipt,
   driveTurn,
   jsonText,
   loadExtension,
   makeCtx,
   setupEnv,
-  stubFetch,
 } from "./harness.ts";
 import type { CtxHarness, TempEnv } from "./harness.ts";
 
@@ -65,7 +63,6 @@ const SPACES_CONTENT = "The user prefers spaces for indentation in Go files.";
 
 test("settled turn then next context contains block with header and record", async () => {
   const { env, pi, harness, store } = setupInject([candidateJson({})]);
-  const stub = stubFetch(() => completedReceipt());
   try {
     await driveTurn(pi, harness, "Always use tabs in Go files please", "done");
     await pi.runCommand("session", harness.ctx);
@@ -80,14 +77,12 @@ test("settled turn then next context contains block with header and record", asy
     assert.match(custom.content, /The user prefers tabs for indentation in Go files\./);
     assert.match(custom.content, /\[[0-9a-f]{8} · preference · user-stated · global\]/);
   } finally {
-    stub.restore();
     store.close();
   }
 });
 
 test("project-scoped record absent under other cwd", async () => {
   const { env, pi, harness, store } = setupInject([candidateJson({ scope: "project" })]);
-  const stub = stubFetch(() => completedReceipt());
   try {
     await driveTurn(pi, harness, "Always use tabs in Go files please", "done");
     await pi.runCommand("session", harness.ctx);
@@ -96,7 +91,6 @@ test("project-scoped record absent under other cwd", async () => {
     const elsewhere = await emitContext(pi, harness, "/some/other/project", [{ role: "user", content: "write code" }]);
     assert.equal((elsewhere[0] as { messages?: unknown[] } | undefined)?.messages, undefined);
   } finally {
-    stub.restore();
     store.close();
   }
 });
@@ -106,7 +100,6 @@ test("superseded revision content absent from block", async () => {
     candidateJson({}),
     candidateJson({ content: SPACES_CONTENT, value: "spaces", quote: "Always use spaces in Go files" }),
   ]);
-  const stub = stubFetch(() => completedReceipt());
   try {
     await driveTurn(pi, harness, "Always use tabs in Go files please", "done");
     await pi.runCommand("session", harness.ctx);
@@ -118,14 +111,12 @@ test("superseded revision content absent from block", async () => {
     assert.match(custom.content, /prefers spaces/);
     assert.equal(custom.content.includes("prefers tabs"), false);
   } finally {
-    stub.restore();
     store.close();
   }
 });
 
 test("paused and opted-out produce no injected message", async () => {
   const { env, pi, harness, store } = setupInject([candidateJson({})]);
-  const stub = stubFetch(() => completedReceipt());
   try {
     await driveTurn(pi, harness, "Always use tabs in Go files please", "done");
     await pi.runCommand("session", harness.ctx);
@@ -137,7 +128,6 @@ test("paused and opted-out produce no injected message", async () => {
     const optedOut = await emitContext(pi, harness, env.cwd, [{ role: "user", content: "write Go code" }]);
     assert.equal((optedOut[0] as { messages?: unknown[] } | undefined)?.messages, undefined);
   } finally {
-    stub.restore();
     store.close();
   }
 });
@@ -153,7 +143,6 @@ test("hypothesis absent until apply_hypotheses enabled", async () => {
   });
   const { env, pi, harness, store } = setupInject([hypJson, hypJson]);
   store.setSetting("allow_inference", "1");
-  const stub = stubFetch(() => completedReceipt());
   try {
     await driveTurn(pi, harness, "We shipped the migration on Tuesday", "noted");
     await pi.runCommand("session", harness.ctx);
@@ -171,7 +160,6 @@ test("hypothesis absent until apply_hypotheses enabled", async () => {
     assert.match(custom.content, /\[tentative hypothesis\]/);
     assert.match(custom.content, /may ship on Fridays/);
   } finally {
-    stub.restore();
     store.close();
   }
 });
@@ -236,20 +224,18 @@ test("char cap keeps whole records only", async () => {
   }
 });
 
-test("pre-existing hindsight-style message preserved after ours", async () => {
+test("pre-existing other-extension message preserved after ours", async () => {
   const { env, pi, harness, store } = setupInject([candidateJson({})]);
-  const stub = stubFetch(() => completedReceipt());
   try {
     await driveTurn(pi, harness, "Always use tabs in Go files please", "done");
     await pi.runCommand("session", harness.ctx);
-    const hindsightMessage = { role: "custom", customType: "hindsight-recall", content: "HSRECALL", display: false, timestamp: 42 };
-    const result = await emitContext(pi, harness, env.cwd, [hindsightMessage, { role: "user", content: "write Go code" }]);
+    const otherMessage = { role: "custom", customType: "other-extension", content: "HSRECALL", display: false, timestamp: 42 };
+    const result = await emitContext(pi, harness, env.cwd, [otherMessage, { role: "user", content: "write Go code" }]);
     const messages = contextMessages(result);
     assert.equal(messages.length, 3);
-    assert.deepEqual(messages[1], hindsightMessage);
+    assert.deepEqual(messages[1], otherMessage);
     assert.equal((messages[0] as { customType: string }).customType, "punkyou");
   } finally {
-    stub.restore();
     store.close();
   }
 });

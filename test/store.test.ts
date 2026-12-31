@@ -98,7 +98,6 @@ test("hypothesis held candidate on 1 turn, active on 2nd distinct turn", () => {
     const promoted = store.getRecord(detail.id);
     assert.ok(promoted);
     assert.equal(promoted.status, "active");
-    assert.equal(store.listOutboxForRecord(promoted.id).filter((row) => row.op === "retain").length, 1);
   } finally {
     store.close();
   }
@@ -132,20 +131,34 @@ test("expired record excluded after sweep", () => {
   }
 });
 
-test("forget hard-deletes record and queues delete op", () => {
+test("forget hard-deletes record revisions and evidence", () => {
   const store = new Store(makeDb());
   try {
     const outcomes = store.applyCandidates([cand({})], [], {});
     const recordId = (outcomes[0] as CandidateOutcome).recordId;
-    const documentIds = store.forgetRecord(recordId);
-    assert.equal(documentIds.length, 1);
+    assert.equal(store.forgetRecord(recordId), 1);
     assert.equal(store.getRecord(recordId), null);
     assert.equal(store.listRecords({}).length, 0);
-    assert.equal(store.deletionStatus(documentIds[0] as string), "pending");
-    const outbox = store.listOutboxForRecord(recordId);
-    assert.equal(outbox.some((row) => row.op === "delete"), true);
+    const revisions = store.db.prepare("SELECT COUNT(*) AS c FROM revisions").get() as { c: number };
+    assert.equal(Number(revisions.c), 0);
   } finally {
     store.close();
+  }
+});
+
+test("reopen drops legacy outbox and deletions tables", () => {
+  const path = makeDb();
+  const first = new Store(path);
+  first.db.exec("CREATE TABLE outbox (id TEXT)");
+  first.db.exec("CREATE TABLE deletions (document_id TEXT)");
+  first.close();
+  const second = new Store(path);
+  try {
+    const names = second.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('outbox','deletions')").all() as unknown as { name: string }[];
+    assert.deepEqual(names, []);
+    assert.equal(second.counts().records.active ?? 0, 0);
+  } finally {
+    second.close();
   }
 });
 

@@ -142,8 +142,7 @@ export interface TempEnv {
 }
 
 const ENV_KEYS = [
-  "PUNKYOU_DB", "PI_CODING_AGENT_DIR", "PUNKYOU_DISABLED", "HINDSIGHT_IGNORE",
-  "PUNKYOU_API_URL", "PUNKYOU_API_KEY", "PUNKYOU_BANK", "PUNKYOU_MODEL",
+  "PUNKYOU_DB", "PI_CODING_AGENT_DIR", "PUNKYOU_DISABLED", "PUNKYOU_MODEL",
 ];
 
 export function setupEnv(): TempEnv {
@@ -169,50 +168,7 @@ export async function driveTurn(pi: FakePi, harness: CtxHarness, prompt: string,
   await pi.emit("agent_settled", { type: "agent_settled", aborted: false }, harness.ctx);
 }
 
-export interface FakeFetchResponse {
-  status: number;
-  ok: boolean;
-  json: () => Promise<unknown>;
-}
-
-export function fakeResponse(status: number, body: unknown): FakeFetchResponse {
-  return {
-    status,
-    ok: status >= 200 && status < 300,
-    json: async () => body,
-  };
-}
-
-export interface FetchCall {
-  url: string;
-  method: string;
-  body: string;
-}
-
-export function stubFetch(handler: (call: FetchCall) => FakeFetchResponse): { calls: FetchCall[]; restore: () => void } {
-  const calls: FetchCall[] = [];
-  const original = globalThis.fetch;
-  globalThis.fetch = (async (url: unknown, init?: { method?: string; body?: unknown }) => {
-    const call: FetchCall = {
-      url: String(url),
-      method: init && typeof init.method === "string" ? init.method : "GET",
-      body: init && typeof init.body === "string" ? init.body : "",
-    };
-    calls.push(call);
-    return handler(call);
-  }) as typeof fetch;
-  return {
-    calls,
-    restore: () => {
-      globalThis.fetch = original;
-    },
-  };
-}
-
 export function jsonText(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export function completedReceipt(): FakeFetchResponse {
-  return fakeResponse(200, { status: "completed", success: true, async: false });
-}
