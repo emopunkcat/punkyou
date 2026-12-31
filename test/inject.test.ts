@@ -224,17 +224,24 @@ test("char cap keeps whole records only", async () => {
   }
 });
 
-test("pre-existing other-extension message preserved after ours", async () => {
+test("block inserted before current user message; history prefix untouched", async () => {
   const { env, pi, harness, store } = setupInject([candidateJson({})]);
   try {
     await driveTurn(pi, harness, "Always use tabs in Go files please", "done");
     await pi.runCommand("session", harness.ctx);
     const otherMessage = { role: "custom", customType: "other-extension", content: "HSRECALL", display: false, timestamp: 42 };
-    const result = await emitContext(pi, harness, env.cwd, [otherMessage, { role: "user", content: "write Go code" }]);
+    const history = [
+      otherMessage,
+      { role: "user", content: "earlier prompt" },
+      { role: "assistant", content: "earlier reply" },
+      { role: "user", content: "write Go code" },
+    ];
+    const result = await emitContext(pi, harness, env.cwd, history);
     const messages = contextMessages(result);
-    assert.equal(messages.length, 3);
-    assert.deepEqual(messages[1], otherMessage);
-    assert.equal((messages[0] as { customType: string }).customType, "punkyou");
+    assert.equal(messages.length, 5);
+    assert.deepEqual(messages.slice(0, 3), history.slice(0, 3));
+    assert.equal((messages[3] as { customType: string }).customType, "punkyou");
+    assert.deepEqual(messages[4], history[3]);
   } finally {
     store.close();
   }

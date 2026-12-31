@@ -26,7 +26,7 @@ flowchart TD
   INF -->|"allow_inference"| REC
   INF -.->|"off by default"| DROP["Dropped"]
   REC --> INJ["Select + render block"]
-  INJ --> CTX["context hook: prepend message"]
+  INJ --> CTX["context hook: insert before current prompt"]
   CTX --> LLM["LLM call (current instructions win)"]
   CMD["/punkyou commands"] --> REC
   CMD --> W

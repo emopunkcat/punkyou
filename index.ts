@@ -323,7 +323,21 @@ export default function punkyouExtension(pi: ExtensionAPI) {
       display: false,
       timestamp: Date.now(),
     };
-    return { messages: [custom as unknown as (typeof event.messages)[number], ...event.messages] };
+    // Insert immediately before the last user message, not at position 0:
+    // the history prefix before that point stays byte-identical across
+    // turns, so provider prefix caching survives selection changes. Only
+    // the new suffix (block + current prompt) is uncached.
+    let insertAt = event.messages.length;
+    for (let i = event.messages.length - 1; i >= 0; i--) {
+      const message: unknown = event.messages[i];
+      if (message && typeof message === "object" && "role" in message && message.role === "user") {
+        insertAt = i;
+        break;
+      }
+    }
+    const typedCustom = custom as unknown as (typeof event.messages)[number];
+    const messages = [...event.messages.slice(0, insertAt), typedCustom, ...event.messages.slice(insertAt)];
+    return { messages };
   });
 
   pi.on("session_start", async (_event, ctx) => {
