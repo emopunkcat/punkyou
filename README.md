@@ -14,6 +14,31 @@ rows may sit `pending` with `HTTP 402 ...` in `/punkyou status`. `accepted`
 is unconfirmed. Only GET-verified rows are `completed`. Local learning
 and injection do not depend on Hindsight.
 
+## Flow
+
+```mermaid
+flowchart TD
+  P["User prompt"] -->|"before_agent_start"| CAP["Capture turn (redacted)"]
+  CAP --> DB[("SQLite turns")]
+  DB --> W["Worker: claim batch"]
+  W --> EX["Extract candidates (model)"]
+  EX --> GATE{"Provenance gates"}
+  GATE -->|"user quote"| US["user-stated"]
+  GATE -->|"elsewhere in transcript"| OBS["observed"]
+  GATE -->|"unverified"| INF["inferred"]
+  US --> REC["Records + revisions + evidence"]
+  OBS --> REC
+  INF -->|"allow_inference"| REC
+  INF -.->|"off by default"| DROP["Dropped"]
+  REC --> OUT["Outbox"]
+  OUT --> HS["Hindsight bank: punkyou"]
+  REC --> INJ["Select + render block"]
+  INJ --> CTX["context hook: prepend message"]
+  CTX --> LLM["LLM call (current instructions win)"]
+  CMD["/punkyou commands"] --> REC
+  CMD --> W
+```
+
 ## Pipeline
 
 1. **Capture.** Settled turn -> redacted prompt+reply stored in SQLite.
